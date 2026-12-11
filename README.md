@@ -2,7 +2,7 @@
 
 This repository holds 'recipes' I can use to run local AI models on my Surface Laptop Ultra with 64 GB RAM.
 
-[!IMPORTANT]
+> [!IMPORTANT]
 > A large majority of the code here is written by AI
 
 # Notes
