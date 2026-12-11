@@ -1,0 +1,76 @@
+# Introduction
+
+This repository holds 'recipes' I can use to run local AI models on my Surface Laptop Ultra with 64 GB RAM.
+
+[!IMPORTANT]
+> A large majority of the code here is written by AI
+
+# Local LLM
+
+Run a local OpenAI-compatible endpoint with llama.cpp and connect [Pi](https://pi.dev/) to it for coding. Both launchers use the same [C# file-based app](scripts/llm.cs) and recipes. llama.cpp and standalone Pi come from pinned GitHub releases; model weights come directly from Hugging Face. Downloads, tools, weights, and Pi state stay in `%USERPROFILE%\Llm` on Windows and `~/llm` on Linux.
+
+**Prerequisites:** The latest [.NET SDK](https://dotnet.microsoft.com/download) (11 or newer) must already be installed and on `PATH` in each OS you use. Check with `dotnet --list-sdks`. The launchers do not install .NET. See [`dotnetup`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnetup/) to install .NET.
+
+## Surface Laptop Ultra recipe
+
+The default is [Qwen4-35B-A3B UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), a text-only setup with a 16,384-token context and one request slot. The two GGUF shards total **30.9 GB (28.8 GiB) on disk**; reserve at least 35 GiB per OS. The large n-gram embedding stays memory-mapped on disk and is read on demand. The three-bit weights give the RTX Spark N1X more headroom than the four-bit variant, and llama.cpp is asked to leave 2 GiB free on the GPU. Actual fit and speed depend on free GPU memory and, with WSL, on the VM's RAM limit. The recipe does not enable vision or speculative decoding.
+
+The default backend is native ARM64 CUDA on the Surface, using a driver that supports CUDA 13.5. On Ubuntu 26.04 under WSL 2, check `nvidia-smi` before using CUDA (try `/usr/lib/wsl/lib/nvidia-smi` if it is not on `PATH`). Use the Windows host GPU driver; do not install a Linux NVIDIA display driver in WSL. Run the server and agent on the same side of WSL to keep loopback and storage predictable. Avoid running two model servers at once on this machine.
+
+Generally, the server is run on Windows and the agent is run on either Windows or WSL 2, wherever coding is needed. WSL's 'mirrored' networking mode allows seamless access to the API endpoint.
+
+## Windows (PowerShell)
+
+From the repository, using the Windows copies of PowerShell, `curl.exe`, and `tar.exe`:
+
+```powershell
+.\llm.ps1 install-server
+.\llm.ps1 download-model qwen4-35b-a3b
+.\llm.ps1 install-agent
+.\llm.ps1 start-server qwen4-35b-a3b
+```
+
+In another terminal, **from the project you want Pi to work on**, run:
+
+```powershell
+& 'C:\path\to\local-llm\llm.ps1' start-agent qwen4-35b-a3b
+```
+
+## Linux / WSL 2 (Bash)
+
+From the repository, using `curl` and `tar`:
+
+```bash
+bash ./llm.sh install-server
+bash ./llm.sh download-model qwen4-35b-a3b
+bash ./llm.sh install-agent
+bash ./llm.sh start-server qwen4-35b-a3b
+```
+
+In another terminal, **from the project you want Pi to work on**, run:
+
+```bash
+bash /path/to/local-llm/llm.sh start-agent qwen4-35b-a3b
+```
+
+The endpoint binds to `127.0.0.1:8080` only, with no server API key. Once `curl http://127.0.0.1:8080/v1/models` lists `qwen4-35b-a3b`, Pi can connect. Its `local` API key is a placeholder for the client, not authentication. Pi can read/edit files and run commands with your permissions; launch it only in a project you trust. Stop the foreground server with Ctrl+C.
+
+### Resume a Pi session
+
+Both launchers pass arguments after `start-agent` and its optional recipe to Pi. Use `--resume` to open the session picker or `--continue` to reopen the latest session for the current directory:
+
+```bash
+bash /path/to/local-llm/llm.sh start-agent --resume
+bash /path/to/local-llm/llm.sh start-agent qwen4-35b-a3b --continue
+```
+
+In PowerShell, use `.\llm.ps1 start-agent --resume` or `.\llm.ps1 start-agent --continue`. Use `--` before a positional Pi argument if you are omitting the recipe, for example `start-agent -- "Explain this project"`.
+
+## Backends and recipes
+
+- **Temporarily override a recipe's context:** set `LLM_CONTEXT_SIZE` before running `start-server`. `start-agent` reads the actual context from the running server. Larger contexts reserve more memory; unset `LLM_CONTEXT_SIZE` and restart to return to the recipe default.
+- **Server logging:** `start-server` logs to the console and to a new file under `%USERPROFILE%\Llm\logs` on Windows or `~/llm/logs` on Linux. It prints the full log path at startup. Set `LLAMA_ARG_LOG_FILE` to override the path (llama.cpp overwrites an existing file at that path), or `LLAMA_ARG_LOG_VERBOSITY=3` to reduce logging from the default trace level to info. Logs can contain local paths and request details.
+- **Try the four-bit Qwen4 recipe:** use `download-model qwen4-35b-a3b-q4`, then `start-server qwen4-35b-a3b-q4`. The recipe sets a 128K context and `q8_0` for both KV caches without environment variables. It uses the same llama.cpp installation as the three-bit recipe but downloads **36.2 GB (33.8 GiB)** into a separate directory and needs more GPU memory. Stop the other model server before starting it on the same port.
+- **Change backend without re-downloading the model:** `install-server cpu`, then `start-server qwen4-35b-a3b cpu`. CPU inference is slower and may need more WSL RAM. Windows and Linux ARM64/x64 are supported by the launchers; CUDA requires a compatible NVIDIA driver on either architecture.
+- **Add a model without reinstalling llama.cpp or Pi:** add a JSON file in [`recipes/`](recipes/) using the Qwen recipe as a template. Set the recipe filename and `id` to the same value. Pin the Hugging Face revision, list the GGUF shards in load order, and include each size and SHA-256. The launcher passes the first shard to llama.cpp, and Pi uses the same recipe ID and context settings.
+- **Resume or remove:** rerun `download-model` to resume interrupted GGUF transfers. New downloads are verified before being put into use. To uninstall, delete the `Llm`/`llm` data directory after stopping both processes; this also removes Pi's saved sessions. Windows and WSL have separate data directories.

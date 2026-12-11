@@ -1,0 +1,33 @@
+{
+  "id": "qwen4-35b-a3b-q4",
+  "name": "Qwen4-35B-A3B (Unsloth UD-Q4_K_XL)",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+  "variant": "UD-Q4_K_XL",
+  "files": [
+    {
+      "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "bytes": 24719106144,
+      "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+    },
+    {
+      "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  ],
+  "contextWindow": 131072,
+  "maxTokens": 4096,
+  "serverArgs": [
+    "--load-mode", "mmap",
+    "--lazy-mode", "on",
+    "--cache-type-k", "q8_0",
+    "--cache-type-v", "q8_0",
+    "--reasoning", "off",
+    "--temp", "0.7",
+    "--top-p", "0.8",
+    "--top-k", "20",
+    "--min-p", "0",
+    "--presence-penalty", "1.5"
+  ]
+}

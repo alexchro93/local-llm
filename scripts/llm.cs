@@ -1,0 +1,326 @@
+#:property TargetFramework=net11.0
+#:property PublishAot=false
+#:property NuGetAudit=false
+
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+const string defaultRecipe = "qwen4-35b-a3b";
+const string host = "127.0.0.1";
+const string port = "8080";
+const string baseUrl = $"http://{host}:{port}/v1";
+const string usage = "Commands: install-server [cuda|cpu], download-model [recipe], start-server [recipe] [cuda|cpu], install-agent, start-agent [recipe] [--] [Pi arguments...].";
+var windows = OperatingSystem.IsWindows();
+var scripts = SourceDirectory();
+var home = Environment.GetEnvironmentVariable(windows ? "USERPROFILE" : "HOME");
+var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+var curl = windows ? "curl.exe" : "curl";
+var tar = windows ? "tar.exe" : "tar";
+var serverName = windows ? "llama-server.exe" : "llama-server";
+var piName = windows ? "pi.exe" : "pi";
+
+try
+{
+  if ((!windows && !OperatingSystem.IsLinux()) || RuntimeInformation.ProcessArchitecture is not (Architecture.Arm64 or Architecture.X64))
+    throw new InvalidOperationException("Use the native ARM64 or x64 .NET SDK on Windows or Linux.");
+
+  if (string.IsNullOrWhiteSpace(home))
+    throw new InvalidOperationException("The current user must have a home directory.");
+
+  var root = Path.Combine(home, windows ? "Llm" : "llm");
+  var platform = $"{(windows ? "win32" : "linux")}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
+  var release = ReadJson<JsonElement>(Path.Combine(scripts, "llama-release.json"));
+  var llamaTag = release.GetProperty("tag").GetString() ?? throw new JsonException("Missing llama.cpp release tag.");
+  var pi = ReadJson<PiRelease>(Path.Combine(scripts, "pi-release.json"));
+  var piDir = Path.Combine(root, "tools", $"pi-{pi.Tag}-{platform}");
+
+  switch (args)
+  {
+    case ["install-server"]:
+    case ["install-server", _]:
+      var installBackend = args.ElementAtOrDefault(1) ?? "cuda";
+      if (installBackend is not ("cuda" or "cpu"))
+        throw new InvalidOperationException($"Unknown backend '{installBackend}'; use cuda or cpu.");
+
+      var archives = release.GetProperty(platform).GetProperty(installBackend).Deserialize<Dictionary<string, string>>(json)
+          ?? throw new JsonException("Missing llama.cpp release archives.");
+      await InstallTool(ServerDir(installBackend), "ggml-org/llama.cpp", llamaTag, archives, serverName, "server.json");
+      break;
+    case ["download-model"]:
+    case ["download-model", _]:
+      var recipe = GetRecipe(args.ElementAtOrDefault(1));
+      foreach (var file in recipe.Files)
+      {
+        var url = $"https://huggingface.co/{recipe.Repo}/resolve/{recipe.Revision}/{recipe.Variant}/{file.Name}";
+        await Download(url, ModelPath(recipe, file), file.Sha256, file.Bytes);
+      }
+
+      Console.WriteLine($"Model ready in {Path.GetDirectoryName(ModelPath(recipe, recipe.Files[0]))}");
+      break;
+    case ["start-server", ..] when args.Length <= 3:
+      await StartServer(GetRecipe(args.ElementAtOrDefault(1)), args.ElementAtOrDefault(2) ?? "cuda");
+      break;
+    case ["install-agent"]:
+      await InstallTool(piDir, "earendil-works/pi", pi.Tag, pi.Archives[platform], piName);
+      break;
+    case ["start-agent", .. var piArgs]:
+      var recipeId = piArgs.FirstOrDefault() is { } first && !first.StartsWith('-') ? first : null;
+      if (recipeId is not null)
+        piArgs = piArgs[1..];
+
+      if (piArgs is ["--", .. var forwarded])
+        piArgs = forwarded;
+
+      await StartAgent(GetRecipe(recipeId), piArgs);
+      break;
+    case []:
+    case ["--help"]:
+      Console.WriteLine(usage);
+      break;
+    default:
+      throw new InvalidOperationException(usage);
+  }
+
+  string ServerDir(string backend) => Path.Combine(root, "tools", $"llama-{llamaTag}-{platform}-{backend}");
+  string ModelPath(Recipe recipe, ModelFile file) => Path.Combine(root, "models", recipe.Id, recipe.Variant, recipe.Revision, file.Name);
+
+  async Task StartServer(Recipe recipe, string backend)
+  {
+    if (backend is not ("cuda" or "cpu"))
+      throw new InvalidOperationException($"Unknown backend '{backend}'; use cuda or cpu.");
+
+    var contextWindow = recipe.ContextWindow;
+    if (Environment.GetEnvironmentVariable("LLM_CONTEXT_SIZE") is { } contextOverride &&
+        (!int.TryParse(contextOverride, NumberStyles.None, CultureInfo.InvariantCulture, out contextWindow) ||
+         contextWindow <= recipe.MaxTokens))
+      throw new InvalidOperationException($"LLM_CONTEXT_SIZE must be a whole number greater than {recipe.MaxTokens}.");
+
+    var dir = ServerDir(backend);
+    var tool = GetTool(dir, $"install-server {backend}", "server.json");
+    foreach (var file in recipe.Files)
+      if (!HasSize(ModelPath(recipe, file), file.Bytes))
+        throw new InvalidOperationException($"Missing or incomplete model shard: {file.Name}. Run download-model {recipe.Id}.");
+
+    var server = Path.Combine(dir, tool.Binary);
+    var libraryPath = windows ? "PATH" : "LD_LIBRARY_PATH";
+    var libraryDirs = tool.Libraries.Select(path => Path.Combine(dir, path)).Append(Environment.GetEnvironmentVariable(libraryPath));
+    Dictionary<string, string> env = new()
+    {
+      [libraryPath] = string.Join(Path.PathSeparator, libraryDirs.Where(path => !string.IsNullOrEmpty(path))),
+      ["LLAMA_ARG_LOG_VERBOSITY"] = Environment.GetEnvironmentVariable("LLAMA_ARG_LOG_VERBOSITY") ?? "4",
+    };
+
+    if (backend == "cuda")
+    {
+      var devices = await Run(server, ["--list-devices"], env, capture: true);
+      if (!Regex.IsMatch(devices, @"\bCUDA\d+:"))
+        throw new InvalidOperationException("llama.cpp found no CUDA device. Check the NVIDIA host driver and WSL GPU support, or use the cpu backend.");
+    }
+
+    var logFile = Environment.GetEnvironmentVariable("LLAMA_ARG_LOG_FILE");
+    if (string.IsNullOrWhiteSpace(logFile))
+    {
+      var logDir = Path.Combine(root, "logs");
+      Directory.CreateDirectory(logDir);
+      logFile = Path.Combine(logDir, $"llama-server-{recipe.Id}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.log");
+    }
+
+    logFile = Path.GetFullPath(logFile);
+    env["LLAMA_ARG_LOG_FILE"] = logFile;
+
+    string[] offload = backend == "cuda" ? ["--fit", "on", "--fit-target", "2048"] : ["--device", "none", "--fit", "off"];
+    Console.WriteLine($"Starting {recipe.Id} on {baseUrl} ({backend}, {contextWindow} token context)");
+    Console.WriteLine($"llama-server log: {logFile}");
+    await Run(server, [
+        "--host", host, "--port", port, "--alias", recipe.Id,
+            "--model", ModelPath(recipe, recipe.Files[0]),
+            "--ctx-size", contextWindow.ToString(CultureInfo.InvariantCulture), "--parallel", "1",
+            "--jinja", "--no-webui", .. offload, .. recipe.ServerArgs,
+        ], env);
+  }
+
+  async Task StartAgent(Recipe recipe, string[] piArgs)
+  {
+    var tool = GetTool(piDir, "install-agent");
+    using var handler = new HttpClientHandler { UseProxy = false };
+    using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+    ServerProperties? properties;
+    try
+    {
+      properties = await client.GetFromJsonAsync<ServerProperties>($"http://{host}:{port}/props", json);
+    }
+    catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+    {
+      throw new InvalidOperationException($"Cannot query llama-server properties at http://{host}:{port}/props. Check that the server is ready. {error.Message}", error);
+    }
+
+    if (properties?.ModelAlias != recipe.Id)
+      throw new InvalidOperationException($"The endpoint is not serving {recipe.Id}. Start the server with that recipe.");
+
+    if (properties.DefaultGenerationSettings?.ContextSize is not int contextWindow || contextWindow <= recipe.MaxTokens)
+      throw new InvalidOperationException($"llama-server did not report a usable context size (must exceed {recipe.MaxTokens} tokens).");
+
+    var state = Path.Combine(root, "pi");
+    var temp = Path.Combine(root, "tmp");
+    Directory.CreateDirectory(state);
+    Directory.CreateDirectory(temp);
+    WriteJson(Path.Combine(state, "models.json"), new
+    {
+      Providers = new Dictionary<string, object>
+      {
+        ["local-llama"] = new
+        {
+          BaseUrl = baseUrl,
+          Api = "openai-completions",
+          ApiKey = "local",
+          Models = new[] { new { recipe.Id, recipe.Name, Input = new[] { "text" }, Reasoning = false, ContextWindow = contextWindow, recipe.MaxTokens } },
+        },
+      },
+    });
+
+    await Run(Path.Combine(piDir, tool.Binary), ["--provider", "local-llama", "--model", recipe.Id, .. piArgs], new()
+    {
+      ["PI_CODING_AGENT_DIR"] = state,
+      ["PI_CODING_AGENT_SESSION_DIR"] = Path.Combine(state, "sessions"),
+      ["TMP"] = temp,
+      ["TEMP"] = temp,
+      ["TMPDIR"] = temp,
+    });
+  }
+
+  return 0;
+}
+catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException or JsonException)
+{
+  Console.Error.WriteLine(error.Message);
+  return 1;
+}
+
+static string SourceDirectory([CallerFilePath] string file = "") => Path.GetDirectoryName(file)!;
+
+T ReadJson<T>(string path) => JsonSerializer.Deserialize<T>(File.ReadAllText(path), json)
+    ?? throw new JsonException($"Missing JSON value in {path}.");
+
+void WriteJson<T>(string path, T data) => File.WriteAllText(path, JsonSerializer.Serialize(data, json) + "\n");
+
+Recipe GetRecipe(string? id)
+{
+  id ??= defaultRecipe;
+  if (!Regex.IsMatch(id, @"\A[a-z0-9][a-z0-9-]*\z"))
+    throw new InvalidOperationException($"Invalid recipe name: {id}.");
+
+  var path = Path.Combine(scripts, "..", "recipes", $"{id}.json");
+  if (!File.Exists(path))
+    throw new InvalidOperationException($"Unknown recipe: {id}. See recipes/ for available names.");
+
+  return ReadJson<Recipe>(path);
+}
+
+static bool HasSize(string path, long? bytes) => File.Exists(path) && (bytes is null || new FileInfo(path).Length == bytes);
+
+async Task Download(string url, string path, string sha256, long? bytes = null)
+{
+  if (HasSize(path, bytes)) return;
+  Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+  var partial = path + ".part";
+  if (bytes is null || !File.Exists(partial) || new FileInfo(partial).Length < bytes)
+  {
+    string[] resume = bytes is not null && File.Exists(partial) ? ["--continue-at", "-"] : [];
+    Console.WriteLine($"Downloading {Path.GetFileName(path)}");
+    await Run(curl, ["--disable", "--fail", "--location", "--retry", "3", "--progress-bar", .. resume, "--output", partial, url]);
+  }
+
+  string actual;
+  await using (var stream = File.OpenRead(partial))
+    actual = Convert.ToHexString(await SHA256.HashDataAsync(stream));
+
+  if (!HasSize(partial, bytes) || !string.Equals(actual, sha256, StringComparison.OrdinalIgnoreCase))
+  {
+    File.Delete(partial);
+    throw new InvalidOperationException($"Verification failed for {Path.GetFileName(path)}; rerun to download a fresh copy.");
+  }
+
+  File.Move(partial, path, overwrite: true);
+}
+
+async Task InstallTool(string dir, string repo, string tag, Dictionary<string, string> archives, string executable, string manifest = "tool.json")
+{
+  if (File.Exists(Path.Combine(dir, manifest)))
+  {
+    Console.WriteLine($"Already installed in {dir}");
+    return;
+  }
+
+  var stage = $"{dir}-{Guid.NewGuid():N}";
+  Directory.CreateDirectory(stage);
+  try
+  {
+    foreach (var (file, hash) in archives)
+    {
+      var archive = Path.Combine(stage, file);
+      await Download($"https://github.com/{repo}/releases/download/{tag}/{file}", archive, hash);
+      await Run(tar, ["-xf", archive, "-C", stage]);
+      File.Delete(archive);
+    }
+
+    var files = Directory.GetFiles(stage, "*", SearchOption.AllDirectories);
+    var binaries = files.Where(path => Path.GetFileName(path) == executable).ToArray();
+    if (binaries.Length != 1)
+      throw new InvalidOperationException($"Expected one {executable} in the release archive.");
+
+    var libraries = files
+        .Where(path => windows ? path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) : Regex.IsMatch(Path.GetFileName(path), @"\.so(?:\.|$)"))
+        .Select(path => Path.GetRelativePath(stage, Path.GetDirectoryName(path)!)).Distinct().ToArray();
+    WriteJson(Path.Combine(stage, manifest), new Tool(Path.GetRelativePath(stage, binaries[0]), libraries));
+    Directory.Move(stage, dir);
+  }
+  finally
+  {
+    if (Directory.Exists(stage)) Directory.Delete(stage, recursive: true);
+  }
+
+  Console.WriteLine($"Installed in {dir}");
+}
+
+Tool GetTool(string dir, string install, string manifest = "tool.json")
+{
+  var path = Path.Combine(dir, manifest);
+  if (!File.Exists(path)) throw new InvalidOperationException($"Run {install} first.");
+  return ReadJson<Tool>(path);
+}
+
+static async Task<string> Run(string file, string[] arguments, Dictionary<string, string>? env = null, bool capture = false)
+{
+  var start = new ProcessStartInfo(file) { RedirectStandardOutput = capture, RedirectStandardError = capture };
+  foreach (var argument in arguments) start.ArgumentList.Add(argument);
+  if (env is not null)
+    foreach (var (key, value) in env) start.Environment[key] = value;
+
+  using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {file}.");
+  var outputTask = capture ? process.StandardOutput.ReadToEndAsync() : Task.FromResult("");
+  var errorsTask = capture ? process.StandardError.ReadToEndAsync() : Task.FromResult("");
+  await process.WaitForExitAsync();
+  var text = await outputTask + await errorsTask;
+  if (process.ExitCode != 0)
+  {
+    if (capture) Console.Error.Write(text);
+    throw new InvalidOperationException($"{Path.GetFileName(file)} exited with status {process.ExitCode}.");
+  }
+
+  return text;
+}
+
+record PiRelease(string Tag, Dictionary<string, Dictionary<string, string>> Archives);
+record Tool(string Binary, string[] Libraries);
+record Recipe(string Id, string Name, string Repo, string Revision, string Variant, ModelFile[] Files, int ContextWindow, int MaxTokens, string[] ServerArgs);
+record ModelFile(string Name, long Bytes, string Sha256);
+record ServerProperties(
+    [property: System.Text.Json.Serialization.JsonPropertyName("model_alias")] string? ModelAlias,
+    [property: System.Text.Json.Serialization.JsonPropertyName("default_generation_settings")] GenerationSettings? DefaultGenerationSettings);
+record GenerationSettings([property: System.Text.Json.Serialization.JsonPropertyName("n_ctx")] int? ContextSize);
