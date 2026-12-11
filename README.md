@@ -5,6 +5,10 @@ This repository holds 'recipes' I can use to run local AI models on my Surface L
 [!IMPORTANT]
 > A large majority of the code here is written by AI
 
+# Notes
+
+- [Unsloth Qwen4 Guide](https://unsloth.ai/docs/models/qwen4)
+
 # Local LLM
 
 Run a local OpenAI-compatible endpoint with llama.cpp and connect [Pi](https://pi.dev/) to it for coding. Both launchers use the same [C# file-based app](scripts/llm.cs) and recipes. llama.cpp and standalone Pi come from pinned GitHub releases; model weights come directly from Hugging Face. Downloads, tools, weights, and Pi state stay in `%USERPROFILE%\Llm` on Windows and `~/llm` on Linux.
