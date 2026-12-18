@@ -18,8 +18,12 @@
   ],
   "contextWindow": 131072,
   "maxTokens": 4096,
+  "serverEnv": {
+    "LLAMA_ARG_LOG_VERBOSITY": "4"
+  },
+  "agentEnv": {},
   "serverArgs": [
-    "--load-mode", "mmap",
+    "--load-mode", "dio",
     "--lazy-mode", "on",
     "--cache-type-k", "q8_0",
     "--cache-type-v", "q8_0",

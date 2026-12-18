@@ -11,7 +11,7 @@ This repository holds 'recipes' I can use to run local AI models on my Surface L
 
 # Local LLM
 
-Run a local OpenAI-compatible endpoint with llama.cpp and connect [Pi](https://pi.dev/) to it for coding. Both launchers use the same [C# file-based app](scripts/llm.cs) and recipes. llama.cpp and standalone Pi come from pinned GitHub releases; model weights come directly from Hugging Face. Downloads, tools, weights, and Pi state stay in `%USERPROFILE%\Llm` on Windows and `~/llm` on Linux.
+Run a local OpenAI-compatible endpoint with llama.cpp and connect [Pi](https://pi.dev/) to it for coding. Both launchers use the same [C# file-based app](scripts/llm.cs) and recipes. By default, llama.cpp and standalone Pi come from pinned GitHub releases; model weights come directly from Hugging Face. Downloads, tools, weights, and Pi state stay in `%USERPROFILE%\Llm` on Windows and `~/llm` on Linux.
 
 **Prerequisites:** The latest [.NET SDK](https://dotnet.microsoft.com/download) (11 or newer) must already be installed and on `PATH` in each OS you use. Check with `dotnet --list-sdks`. The launchers do not install .NET. See [`dotnetup`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnetup/) to install .NET.
 
@@ -57,7 +57,7 @@ In another terminal, **from the project you want Pi to work on**, run:
 bash /path/to/local-llm/llm.sh start-agent qwen4-35b-a3b
 ```
 
-The endpoint binds to `127.0.0.1:8080` only, with no server API key. Once `curl http://127.0.0.1:8080/v1/models` lists `qwen4-35b-a3b`, Pi can connect. Its `local` API key is a placeholder for the client, not authentication. Pi can read/edit files and run commands with your permissions; launch it only in a project you trust. Stop the foreground server with Ctrl+C.
+The endpoint binds to `0.0.0.0:8080` (all IPv4 interfaces), with no server API key by default. From another LAN machine, use `http://<server-lan-ip>:8080/v1` if the host firewall permits it. Restrict inbound access to trusted clients and do not forward the port to the internet. On the host, open [http://127.0.0.1:8080](http://127.0.0.1:8080) for the built-in chat page. Once `curl http://127.0.0.1:8080/v1/models` lists `qwen4-35b-a3b`, Pi can connect. Its `local` API key is a placeholder for the client, not authentication. Pi can read/edit files and run commands with your permissions; launch it only in a project you trust. Stop the foreground server with Ctrl+C.
 
 ### Resume a Pi session
 
@@ -70,11 +70,17 @@ bash /path/to/local-llm/llm.sh start-agent qwen4-35b-a3b --continue
 
 In PowerShell, use `.\llm.ps1 start-agent --resume` or `.\llm.ps1 start-agent --continue`. Use `--` before a positional Pi argument if you are omitting the recipe, for example `start-agent -- "Explain this project"`.
 
+To connect Pi directly to llama-server on another machine, run `start-agent [recipe] --host <hostname-or-ip>` from your project directory. For example: `.\llm.ps1 start-agent qwen4-35b-a3b --host 10.0.0.50 --resume`. Put `--host` before any Pi arguments. The server must be running the same recipe and reachable on TCP port `8080`. Omit `--host` to use `127.0.0.1`.
+
 ## Backends and recipes
 
+See [server arguments and recipe choices](recipes/README.md) for the Q3 and Q4 settings.
+
 - **Temporarily override a recipe's context:** set `LLM_CONTEXT_SIZE` before running `start-server`. `start-agent` reads the actual context from the running server. Larger contexts reserve more memory; unset `LLM_CONTEXT_SIZE` and restart to return to the recipe default.
-- **Server logging:** `start-server` logs to the console and to a new file under `%USERPROFILE%\Llm\logs` on Windows or `~/llm/logs` on Linux. It prints the full log path at startup. Set `LLAMA_ARG_LOG_FILE` to override the path (llama.cpp overwrites an existing file at that path), or `LLAMA_ARG_LOG_VERBOSITY=3` to reduce logging from the default trace level to info. Logs can contain local paths and request details.
+- **Per-recipe environment:** Add variable names and string values to `serverEnv` for llama-server or `agentEnv` for Pi. The values override inherited settings and are passed without path or variable expansion. The launcher still prepends bundled library directories to the server's `PATH` (Windows) or `LD_LIBRARY_PATH` (Linux).
+- **Server logging:** In `serverEnv`, set `"LLAMA_ARG_LOG_VERBOSITY": "3"` for info instead of the default trace level (`"4"`). Omit `LLAMA_ARG_LOG_FILE` for a new timestamped path under the data directory's `logs` folder. If you set it, llama.cpp receives the value as written: relative paths are relative to the launch directory, the parent directory must exist, and an existing log at that path is overwritten. Logs can contain local paths and request details.
 - **Try the four-bit Qwen4 recipe:** use `download-model qwen4-35b-a3b-q4`, then `start-server qwen4-35b-a3b-q4`. The recipe sets a 128K context and `q8_0` for both KV caches without environment variables. It uses the same llama.cpp installation as the three-bit recipe but downloads **36.2 GB (33.8 GiB)** into a separate directory and needs more GPU memory. Stop the other model server before starting it on the same port.
 - **Change backend without re-downloading the model:** `install-server cpu`, then `start-server qwen4-35b-a3b cpu`. CPU inference is slower and may need more WSL RAM. Windows and Linux ARM64/x64 are supported by the launchers; CUDA requires a compatible NVIDIA driver on either architecture.
+- **Update llama.cpp:** run `.\llm.ps1 install-server --update` on Windows or `bash ./llm.sh install-server --update` on Linux. Use `install-server cpu --update` for CPU. The launcher checks recent upstream builds for matching archives, verifies their SHA-256 digests, and selects the new build for the next server start. Older builds, model files, and Pi are left untouched.
 - **Add a model without reinstalling llama.cpp or Pi:** add a JSON file in [`recipes/`](recipes/) using the Qwen recipe as a template. Set the recipe filename and `id` to the same value. Pin the Hugging Face revision, list the GGUF shards in load order, and include each size and SHA-256. The launcher passes the first shard to llama.cpp, and Pi uses the same recipe ID and context settings.
 - **Resume or remove:** rerun `download-model` to resume interrupted GGUF transfers. New downloads are verified before being put into use. To uninstall, delete the `Llm`/`llm` data directory after stopping both processes; this also removes Pi's saved sessions. Windows and WSL have separate data directories.
