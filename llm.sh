@@ -6,4 +6,4 @@ if ! command -v dotnet >/dev/null; then
     exit 1
 fi
 
-exec dotnet run --file "$(dirname -- "${BASH_SOURCE[0]}")/scripts/llm.cs" -- "$@"
+exec dotnet run --file "$(dirname -- "${BASH_SOURCE[0]}")/scripts/llm.cs" --tl:off --verbosity quiet -- "$@"

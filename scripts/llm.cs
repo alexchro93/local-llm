@@ -12,10 +12,11 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 
 const string defaultRecipe = "qwen4-35b-a3b";
-const string host = "127.0.0.1";
+const string bindHost = "0.0.0.0";
+const string clientHost = "127.0.0.1";
 const string port = "8080";
-const string baseUrl = $"http://{host}:{port}/v1";
-const string usage = "Commands: install-server [cuda|cpu], download-model [recipe], start-server [recipe] [cuda|cpu], install-agent, start-agent [recipe] [--] [Pi arguments...].";
+const string usage = "Commands: install-server [cuda|cpu] [--update], download-model [recipe], start-server [recipe] [cuda|cpu], install-agent, start-agent [recipe] [--host <hostname-or-ip>] [--] [Pi arguments...].";
+const string llamaRepo = "ggml-org/llama.cpp";
 var windows = OperatingSystem.IsWindows();
 var scripts = SourceDirectory();
 var home = Environment.GetEnvironmentVariable(windows ? "USERPROFILE" : "HOME");
@@ -42,15 +43,17 @@ try
 
   switch (args)
   {
-    case ["install-server"]:
-    case ["install-server", _]:
-      var installBackend = args.ElementAtOrDefault(1) ?? "cuda";
-      if (installBackend is not ("cuda" or "cpu"))
-        throw new InvalidOperationException($"Unknown backend '{installBackend}'; use cuda or cpu.");
-
-      var archives = release.GetProperty(platform).GetProperty(installBackend).Deserialize<Dictionary<string, string>>(json)
-          ?? throw new JsonException("Missing llama.cpp release archives.");
-      await InstallTool(ServerDir(installBackend), "ggml-org/llama.cpp", llamaTag, archives, serverName, "server.json");
+    case ["install-server", .. var installArgs]:
+      var update = installArgs.Any(arg => arg is "--update" or "-update");
+      var installBackend = installArgs switch
+      {
+        [] or ["--update" or "-update"] => "cuda",
+        [var backend] => backend,
+        [var backend, "--update" or "-update"] => backend,
+        ["--update" or "-update", var backend] => backend,
+        _ => throw new InvalidOperationException("Usage: install-server [cuda|cpu] [--update]"),
+      };
+      await InstallServer(installBackend, update);
       break;
     case ["download-model"]:
     case ["download-model", _]:
@@ -74,10 +77,21 @@ try
       if (recipeId is not null)
         piArgs = piArgs[1..];
 
+      var agentHost = clientHost;
+      if (piArgs is ["--host", var remoteHost, .. var remaining])
+      {
+        if (Uri.CheckHostName(remoteHost) == UriHostNameType.Unknown)
+          throw new InvalidOperationException("start-agent --host requires a hostname or IP address, without a URL scheme or port.");
+        agentHost = remoteHost;
+        piArgs = remaining;
+      }
+      else if (piArgs is ["--host"])
+        throw new InvalidOperationException("start-agent --host requires a hostname or IP address.");
+
       if (piArgs is ["--", .. var forwarded])
         piArgs = forwarded;
 
-      await StartAgent(GetRecipe(recipeId), piArgs);
+      await StartAgent(GetRecipe(recipeId), agentHost, piArgs);
       break;
     case []:
     case ["--help"]:
@@ -87,13 +101,71 @@ try
       throw new InvalidOperationException(usage);
   }
 
-  string ServerDir(string backend) => Path.Combine(root, "tools", $"llama-{llamaTag}-{platform}-{backend}");
+  string ServerDir(string backend, string tag) => Path.Combine(root, "tools", $"llama-{tag}-{platform}-{backend}");
+  string ServerSelection(string backend) => Path.Combine(root, "tools", $"llama-{platform}-{backend}-selected.json");
   string ModelPath(Recipe recipe, ModelFile file) => Path.Combine(root, "models", recipe.Id, recipe.Variant, recipe.Revision, file.Name);
+
+  string SelectedServerTag(string backend)
+  {
+    var selection = ServerSelection(backend);
+    if (File.Exists(selection))
+    {
+      var tag = ReadJson<string>(selection);
+      if (BuildNumber(tag) is not null) return tag;
+      throw new InvalidOperationException($"Invalid llama.cpp build tag in {selection}: {tag}");
+    }
+
+    return llamaTag;
+  }
+
+  async Task InstallServer(string backend, bool update)
+  {
+    ValidateBackend(backend);
+    var tag = SelectedServerTag(backend);
+    if (update)
+    {
+      var pinnedArchives = PinnedServerArchives(backend);
+      var minimum = Math.Max(BuildNumber(tag) ?? 0, BuildNumber(llamaTag) ?? 0);
+      var newer = await FindServerUpdate(llamaTag, pinnedArchives.Keys, minimum);
+      if (newer is { } build)
+      {
+        await InstallTool(ServerDir(backend, build.Tag), llamaRepo, build.Tag, build.Archives, serverName, "server.json");
+        var selection = ServerSelection(backend);
+        var stage = $"{selection}-{Guid.NewGuid():N}.tmp";
+        try
+        {
+          WriteJson(stage, build.Tag);
+          File.Move(stage, selection, overwrite: true);
+        }
+        finally
+        {
+          File.Delete(stage);
+        }
+
+        Console.WriteLine($"Selected llama.cpp {build.Tag} for {backend}.");
+        return;
+      }
+
+      Console.WriteLine("No newer compatible llama.cpp build found in the 30 most recent GitHub releases.");
+    }
+
+    if (tag == llamaTag)
+      await InstallTool(ServerDir(backend, tag), llamaRepo, tag, PinnedServerArchives(backend), serverName, "server.json");
+    else
+    {
+      var dir = ServerDir(backend, tag);
+      GetTool(dir, $"install-server {backend} --update", "server.json");
+      Console.WriteLine($"Already installed in {dir}");
+    }
+  }
+
+  Dictionary<string, string> PinnedServerArchives(string backend) =>
+      release.GetProperty(platform).GetProperty(backend).Deserialize<Dictionary<string, string>>(json)
+      ?? throw new JsonException("Missing llama.cpp release archives.");
 
   async Task StartServer(Recipe recipe, string backend)
   {
-    if (backend is not ("cuda" or "cpu"))
-      throw new InvalidOperationException($"Unknown backend '{backend}'; use cuda or cpu.");
+    ValidateBackend(backend);
 
     var contextWindow = recipe.ContextWindow;
     if (Environment.GetEnvironmentVariable("LLM_CONTEXT_SIZE") is { } contextOverride &&
@@ -101,7 +173,7 @@ try
          contextWindow <= recipe.MaxTokens))
       throw new InvalidOperationException($"LLM_CONTEXT_SIZE must be a whole number greater than {recipe.MaxTokens}.");
 
-    var dir = ServerDir(backend);
+    var dir = ServerDir(backend, SelectedServerTag(backend));
     var tool = GetTool(dir, $"install-server {backend}", "server.json");
     foreach (var file in recipe.Files)
       if (!HasSize(ModelPath(recipe, file), file.Bytes))
@@ -109,55 +181,56 @@ try
 
     var server = Path.Combine(dir, tool.Binary);
     var libraryPath = windows ? "PATH" : "LD_LIBRARY_PATH";
-    var libraryDirs = tool.Libraries.Select(path => Path.Combine(dir, path)).Append(Environment.GetEnvironmentVariable(libraryPath));
-    Dictionary<string, string> env = new()
-    {
-      [libraryPath] = string.Join(Path.PathSeparator, libraryDirs.Where(path => !string.IsNullOrEmpty(path))),
-      ["LLAMA_ARG_LOG_VERBOSITY"] = Environment.GetEnvironmentVariable("LLAMA_ARG_LOG_VERBOSITY") ?? "4",
-    };
+    var env = RecipeEnvironment(recipe, "serverEnv", recipe.ServerEnv);
+    var libraryDirs = tool.Libraries.Select(path => Path.Combine(dir, path))
+        .Append(env.GetValueOrDefault(libraryPath) ?? Environment.GetEnvironmentVariable(libraryPath));
+    env[libraryPath] = string.Join(Path.PathSeparator, libraryDirs.Where(path => !string.IsNullOrEmpty(path)));
+    env.TryAdd("LLAMA_ARG_LOG_VERBOSITY", "4");
 
     if (backend == "cuda")
     {
-      var devices = await Run(server, ["--list-devices"], env, capture: true);
+      var probeEnv = new Dictionary<string, string>(env, env.Comparer);
+      probeEnv.Remove("LLAMA_ARG_LOG_FILE");
+      var devices = await Run(server, ["--list-devices"], probeEnv, capture: true);
       if (!Regex.IsMatch(devices, @"\bCUDA\d+:"))
         throw new InvalidOperationException("llama.cpp found no CUDA device. Check the NVIDIA host driver and WSL GPU support, or use the cpu backend.");
     }
 
-    var logFile = Environment.GetEnvironmentVariable("LLAMA_ARG_LOG_FILE");
-    if (string.IsNullOrWhiteSpace(logFile))
+    if (!env.TryGetValue("LLAMA_ARG_LOG_FILE", out var logFile))
     {
       var logDir = Path.Combine(root, "logs");
       Directory.CreateDirectory(logDir);
       logFile = Path.Combine(logDir, $"llama-server-{recipe.Id}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.log");
+      env.Add("LLAMA_ARG_LOG_FILE", logFile);
     }
 
-    logFile = Path.GetFullPath(logFile);
-    env["LLAMA_ARG_LOG_FILE"] = logFile;
-
     string[] offload = backend == "cuda" ? ["--fit", "on", "--fit-target", "2048"] : ["--device", "none", "--fit", "off"];
-    Console.WriteLine($"Starting {recipe.Id} on {baseUrl} ({backend}, {contextWindow} token context)");
+    Console.WriteLine($"Starting {recipe.Id} on {bindHost}:{port} ({backend}, {contextWindow} token context)");
     Console.WriteLine($"llama-server log: {logFile}");
     await Run(server, [
-        "--host", host, "--port", port, "--alias", recipe.Id,
+        "--host", bindHost, "--port", port, "--alias", recipe.Id,
             "--model", ModelPath(recipe, recipe.Files[0]),
             "--ctx-size", contextWindow.ToString(CultureInfo.InvariantCulture), "--parallel", "1",
-            "--jinja", "--no-webui", .. offload, .. recipe.ServerArgs,
+            "--jinja", "--webui", .. offload, .. recipe.ServerArgs,
         ], env);
   }
 
-  async Task StartAgent(Recipe recipe, string[] piArgs)
+  async Task StartAgent(Recipe recipe, string agentHost, string[] piArgs)
   {
+    var endpoint = new UriBuilder("http", agentHost, int.Parse(port, CultureInfo.InvariantCulture)).Uri;
+    var propertiesUrl = new Uri(endpoint, "props");
+    var env = RecipeEnvironment(recipe, "agentEnv", recipe.AgentEnv);
     var tool = GetTool(piDir, "install-agent");
     using var handler = new HttpClientHandler { UseProxy = false };
     using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
     ServerProperties? properties;
     try
     {
-      properties = await client.GetFromJsonAsync<ServerProperties>($"http://{host}:{port}/props", json);
+      properties = await client.GetFromJsonAsync<ServerProperties>(propertiesUrl, json);
     }
     catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
     {
-      throw new InvalidOperationException($"Cannot query llama-server properties at http://{host}:{port}/props. Check that the server is ready. {error.Message}", error);
+      throw new InvalidOperationException($"Cannot query llama-server properties at {propertiesUrl}. Check that the server is ready. {error.Message}", error);
     }
 
     if (properties?.ModelAlias != recipe.Id)
@@ -166,7 +239,7 @@ try
     if (properties.DefaultGenerationSettings?.ContextSize is not int contextWindow || contextWindow <= recipe.MaxTokens)
       throw new InvalidOperationException($"llama-server did not report a usable context size (must exceed {recipe.MaxTokens} tokens).");
 
-    var state = Path.Combine(root, "pi");
+    var state = env.GetValueOrDefault("PI_CODING_AGENT_DIR") ?? Path.Combine(root, "pi");
     var temp = Path.Combine(root, "tmp");
     Directory.CreateDirectory(state);
     Directory.CreateDirectory(temp);
@@ -176,7 +249,7 @@ try
       {
         ["local-llama"] = new
         {
-          BaseUrl = baseUrl,
+          BaseUrl = new Uri(endpoint, "v1").AbsoluteUri,
           Api = "openai-completions",
           ApiKey = "local",
           Models = new[] { new { recipe.Id, recipe.Name, Input = new[] { "text" }, Reasoning = false, ContextWindow = contextWindow, recipe.MaxTokens } },
@@ -184,14 +257,12 @@ try
       },
     });
 
-    await Run(Path.Combine(piDir, tool.Binary), ["--provider", "local-llama", "--model", recipe.Id, .. piArgs], new()
-    {
-      ["PI_CODING_AGENT_DIR"] = state,
-      ["PI_CODING_AGENT_SESSION_DIR"] = Path.Combine(state, "sessions"),
-      ["TMP"] = temp,
-      ["TEMP"] = temp,
-      ["TMPDIR"] = temp,
-    });
+    env.TryAdd("PI_CODING_AGENT_DIR", state);
+    env.TryAdd("PI_CODING_AGENT_SESSION_DIR", Path.Combine(state, "sessions"));
+    env.TryAdd("TMP", temp);
+    env.TryAdd("TEMP", temp);
+    env.TryAdd("TMPDIR", temp);
+    await Run(Path.Combine(piDir, tool.Binary), ["--provider", "local-llama", "--model", recipe.Id, .. piArgs], env);
   }
 
   return 0;
@@ -203,6 +274,69 @@ catch (Exception error) when (error is IOException or UnauthorizedAccessExceptio
 }
 
 static string SourceDirectory([CallerFilePath] string file = "") => Path.GetDirectoryName(file)!;
+
+Dictionary<string, string> RecipeEnvironment(Recipe recipe, string section, Dictionary<string, string>? entries)
+{
+  var env = new Dictionary<string, string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+  foreach (var (key, value) in entries ?? [])
+  {
+    if (key.Length == 0 || key.Contains('=') || key.Contains('\0') || value is null || value.Contains('\0'))
+      throw new InvalidOperationException($"Recipe {recipe.Id}: {section} must contain valid environment variable names and string values.");
+    if (!env.TryAdd(key, value))
+      throw new InvalidOperationException($"Recipe {recipe.Id}: duplicate variable '{key}' in {section}.");
+  }
+
+  return env;
+}
+
+static void ValidateBackend(string backend)
+{
+  if (backend is not ("cuda" or "cpu"))
+    throw new InvalidOperationException($"Unknown backend '{backend}'; use cuda or cpu.");
+}
+
+static int? BuildNumber(string tag) =>
+    tag.StartsWith('b') && int.TryParse(tag.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var build) ? build : null;
+
+async Task<ServerBuild?> FindServerUpdate(string pinnedTag, IReadOnlyCollection<string> pinnedFiles, int minimum)
+{
+  using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+  client.DefaultRequestHeaders.UserAgent.ParseAdd("local-llm");
+  GitHubRelease[] releases;
+  try
+  {
+    // The upstream binary builds are prereleases, not the GitHub "latest" release.
+    releases = await client.GetFromJsonAsync<GitHubRelease[]>($"https://api.github.com/repos/{llamaRepo}/releases?per_page=30", json)
+        ?? throw new JsonException("Missing llama.cpp GitHub releases.");
+  }
+  catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+  {
+    throw new InvalidOperationException($"Cannot check for llama.cpp updates: {error.Message}", error);
+  }
+
+  ServerBuild? best = null;
+  foreach (var candidate in releases)
+  {
+    if (BuildNumber(candidate.Tag) is not int number || number <= minimum) continue;
+
+    var archives = new Dictionary<string, string>(StringComparer.Ordinal);
+    foreach (var pinnedFile in pinnedFiles)
+    {
+      var name = pinnedFile.Replace(pinnedTag, candidate.Tag, StringComparison.Ordinal);
+      var asset = candidate.Assets.FirstOrDefault(asset => asset.Name == name);
+      if (asset?.Digest is not { } digest || !Regex.IsMatch(digest, @"\Asha256:[0-9a-fA-F]{64}\z")) break;
+      archives.Add(name, digest[7..]);
+    }
+
+    if (archives.Count == pinnedFiles.Count)
+    {
+      best = new(candidate.Tag, archives);
+      minimum = number;
+    }
+  }
+
+  return best;
+}
 
 T ReadJson<T>(string path) => JsonSerializer.Deserialize<T>(File.ReadAllText(path), json)
     ?? throw new JsonException($"Missing JSON value in {path}.");
@@ -317,8 +451,12 @@ static async Task<string> Run(string file, string[] arguments, Dictionary<string
 }
 
 record PiRelease(string Tag, Dictionary<string, Dictionary<string, string>> Archives);
+record GitHubRelease([property: System.Text.Json.Serialization.JsonPropertyName("tag_name")] string Tag, GitHubAsset[] Assets);
+record GitHubAsset(string Name, string? Digest);
+record ServerBuild(string Tag, Dictionary<string, string> Archives);
 record Tool(string Binary, string[] Libraries);
-record Recipe(string Id, string Name, string Repo, string Revision, string Variant, ModelFile[] Files, int ContextWindow, int MaxTokens, string[] ServerArgs);
+record Recipe(string Id, string Name, string Repo, string Revision, string Variant, ModelFile[] Files, int ContextWindow, int MaxTokens, string[] ServerArgs,
+    Dictionary<string, string>? ServerEnv = null, Dictionary<string, string>? AgentEnv = null);
 record ModelFile(string Name, long Bytes, string Sha256);
 record ServerProperties(
     [property: System.Text.Json.Serialization.JsonPropertyName("model_alias")] string? ModelAlias,

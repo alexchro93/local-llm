@@ -16,10 +16,14 @@
       "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     }
   ],
-  "contextWindow": 16384,
+  "contextWindow": 262144,
   "maxTokens": 4096,
+  "serverEnv": {
+    "LLAMA_ARG_LOG_VERBOSITY": "4"
+  },
+  "agentEnv": {},
   "serverArgs": [
-    "--load-mode", "mmap",
+    "--load-mode", "dio",
     "--lazy-mode", "on",
     "--reasoning", "off",
     "--temp", "0.7",
