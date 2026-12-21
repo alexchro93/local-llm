@@ -15,7 +15,7 @@ const string defaultRecipe = "qwen4-35b-a3b";
 const string bindHost = "0.0.0.0";
 const string clientHost = "127.0.0.1";
 const string port = "8080";
-const string usage = "Commands: install-server [cuda|cpu] [--update], download-model [recipe], start-server [recipe] [cuda|cpu], install-agent, start-agent [recipe] [--host <hostname-or-ip>] [--] [Pi arguments...].";
+const string usage = "Commands: generate-codex-catalog, install-server [cuda|cpu] [--update], download-model [recipe], start-server [recipe] [cuda|cpu], install-agent, start-agent [recipe] [--host <hostname-or-ip>] [--] [Pi arguments...].";
 const string llamaRepo = "ggml-org/llama.cpp";
 var windows = OperatingSystem.IsWindows();
 var scripts = SourceDirectory();
@@ -43,6 +43,9 @@ try
 
   switch (args)
   {
+    case ["generate-codex-catalog"]:
+      GenerateCodexCatalog();
+      break;
     case ["install-server", .. var installArgs]:
       var update = installArgs.Any(arg => arg is "--update" or "-update");
       var installBackend = installArgs switch
@@ -103,7 +106,7 @@ try
 
   string ServerDir(string backend, string tag) => Path.Combine(root, "tools", $"llama-{tag}-{platform}-{backend}");
   string ServerSelection(string backend) => Path.Combine(root, "tools", $"llama-{platform}-{backend}-selected.json");
-  string ModelPath(Recipe recipe, ModelFile file) => Path.Combine(root, "models", recipe.Id, recipe.Variant, recipe.Revision, file.Name);
+  string ModelPath(Recipe recipe, ModelFile file) => Path.Combine(root, "models", recipe.ModelId ?? recipe.Id, recipe.Variant, recipe.Revision, file.Name);
 
   string SelectedServerTag(string backend)
   {
@@ -243,6 +246,10 @@ try
     var temp = Path.Combine(root, "tmp");
     Directory.CreateDirectory(state);
     Directory.CreateDirectory(temp);
+    var model = new PiModel(recipe.Id, recipe.Name, ["text"], contextWindow, recipe.MaxTokens, recipe.ThinkingLevelMap);
+    if (model.Reasoning && !piArgs.Contains("--thinking"))
+      piArgs = ["--thinking", "off", .. piArgs];
+
     WriteJson(Path.Combine(state, "models.json"), new
     {
       Providers = new Dictionary<string, object>
@@ -252,7 +259,7 @@ try
           BaseUrl = new Uri(endpoint, "v1").AbsoluteUri,
           Api = "openai-completions",
           ApiKey = "local",
-          Models = new[] { new { recipe.Id, recipe.Name, Input = new[] { "text" }, Reasoning = false, ContextWindow = contextWindow, recipe.MaxTokens } },
+          Models = new[] { model },
         },
       },
     });
@@ -343,6 +350,56 @@ T ReadJson<T>(string path) => JsonSerializer.Deserialize<T>(File.ReadAllText(pat
 
 void WriteJson<T>(string path, T data) => File.WriteAllText(path, JsonSerializer.Serialize(data, json) + "\n");
 
+void GenerateCodexCatalog()
+{
+  var recipes = Directory.EnumerateFiles(Path.Combine(scripts, "..", "recipes"), "*.json")
+      .Select(path => GetRecipe(Path.GetFileNameWithoutExtension(path)))
+      .OrderBy(recipe => recipe.Id, StringComparer.Ordinal);
+  var models = recipes.Select((recipe, priority) =>
+  {
+    var efforts = (recipe.ThinkingLevelMap?.Values ?? Enumerable.Empty<string?>())
+        .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+    return new
+    {
+      slug = recipe.Id,
+      display_name = recipe.Name,
+      description = $"Local {recipe.Variant} via llama-server",
+      context_window = recipe.ContextWindow,
+      max_context_window = recipe.ContextWindow,
+      default_reasoning_level = efforts.Contains("low") ? "low" : efforts.FirstOrDefault(),
+      supported_reasoning_levels = efforts.Select(effort => new
+      {
+        effort,
+        description = effort switch
+        {
+          "none" => "Disable thinking",
+          "low" => "Light reasoning for routine tasks",
+          "high" => "Deeper reasoning for complex tasks",
+          "xhigh" => "Extra reasoning for difficult tasks",
+          _ => throw new InvalidOperationException($"Unsupported Codex effort '{effort}' in {recipe.Id}."),
+        },
+      }).ToArray(),
+      input_modalities = new[] { "text" },
+      shell_type = "shell_command",
+      visibility = "list",
+      supported_in_api = true,
+      priority,
+      base_instructions = "You are a coding agent. Follow the user's instructions and repository guidance. Inspect relevant files before editing, preserve unrelated changes, and verify your work.",
+      supports_reasoning_summaries = false,
+      supports_reasoning_summary_parameter = false,
+      support_verbosity = false,
+      supports_parallel_tool_calls = true,
+      truncation_policy = new { mode = "tokens", limit = 10000 },
+      experimental_supported_tools = Array.Empty<string>(),
+    };
+  }).ToArray();
+
+  var directory = Directory.CreateDirectory(Path.Combine(scripts, "..", "codex"));
+  var path = Path.Combine(directory.FullName, "models.json");
+  WriteJson(path, new { models });
+  Console.WriteLine($"Generated {path}");
+}
+
 Recipe GetRecipe(string? id)
 {
   id ??= defaultRecipe;
@@ -353,7 +410,10 @@ Recipe GetRecipe(string? id)
   if (!File.Exists(path))
     throw new InvalidOperationException($"Unknown recipe: {id}. See recipes/ for available names.");
 
-  return ReadJson<Recipe>(path);
+  var recipe = ReadJson<Recipe>(path);
+  if (recipe.ModelId is { } modelId && !Regex.IsMatch(modelId, @"\A[a-z0-9][a-z0-9-]*\z"))
+    throw new InvalidOperationException($"Invalid model ID: {modelId}.");
+  return recipe;
 }
 
 static bool HasSize(string path, long? bytes) => File.Exists(path) && (bytes is null || new FileInfo(path).Length == bytes);
@@ -456,8 +516,15 @@ record GitHubAsset(string Name, string? Digest);
 record ServerBuild(string Tag, Dictionary<string, string> Archives);
 record Tool(string Binary, string[] Libraries);
 record Recipe(string Id, string Name, string Repo, string Revision, string Variant, ModelFile[] Files, int ContextWindow, int MaxTokens, string[] ServerArgs,
-    Dictionary<string, string>? ServerEnv = null, Dictionary<string, string>? AgentEnv = null);
+    Dictionary<string, string>? ServerEnv = null, Dictionary<string, string>? AgentEnv = null,
+    string? ModelId = null, Dictionary<string, string?>? ThinkingLevelMap = null);
 record ModelFile(string Name, long Bytes, string Sha256);
+record PiModel(string Id, string Name, string[] Input, int ContextWindow, int MaxTokens,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    Dictionary<string, string?>? ThinkingLevelMap)
+{
+  public bool Reasoning => ThinkingLevelMap is not null;
+}
 record ServerProperties(
     [property: System.Text.Json.Serialization.JsonPropertyName("model_alias")] string? ModelAlias,
     [property: System.Text.Json.Serialization.JsonPropertyName("default_generation_settings")] GenerationSettings? DefaultGenerationSettings);

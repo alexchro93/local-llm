@@ -1,5 +1,6 @@
 {
   "id": "qwen4-35b-a3b-q4",
+  "modelId": "qwen4-35b-a3b-q4",
   "name": "Qwen4-35B-A3B (Unsloth UD-Q4_K_XL)",
   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
@@ -16,8 +17,17 @@
       "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     }
   ],
-  "contextWindow": 131072,
+  "contextWindow": 65536,
   "maxTokens": 4096,
+  "thinkingLevelMap": {
+    "off": "none",
+    "minimal": null,
+    "low": "low",
+    "medium": null,
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": null
+  },
   "serverEnv": {
     "LLAMA_ARG_LOG_VERBOSITY": "4"
   },
@@ -27,7 +37,10 @@
     "--lazy-mode", "on",
     "--cache-type-k", "q8_0",
     "--cache-type-v", "q8_0",
-    "--reasoning", "off",
+    "--flash-attn", "on",
+    "--cache-ram", "4096",
+    "--reasoning", "auto",
+    "--spec-type", "draft-mtp",
     "--temp", "0.7",
     "--top-p", "0.8",
     "--top-k", "20",

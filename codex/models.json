@@ -1,0 +1,90 @@
+{
+  "models": [
+    {
+      "slug": "qwen4-35b-a3b",
+      "display_name": "Qwen4-35B-A3B (Unsloth UD-Q3_K_XL)",
+      "description": "Local UD-Q3_K_XL via llama-server",
+      "context_window": 65536,
+      "max_context_window": 65536,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "none",
+          "description": "Disable thinking"
+        },
+        {
+          "effort": "low",
+          "description": "Light reasoning for routine tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deeper reasoning for complex tasks"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra reasoning for difficult tasks"
+        }
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 0,
+      "base_instructions": "You are a coding agent. Follow the user\u0027s instructions and repository guidance. Inspect relevant files before editing, preserve unrelated changes, and verify your work.",
+      "supports_reasoning_summaries": false,
+      "supports_reasoning_summary_parameter": false,
+      "support_verbosity": false,
+      "supports_parallel_tool_calls": true,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "experimental_supported_tools": []
+    },
+    {
+      "slug": "qwen4-35b-a3b-q4",
+      "display_name": "Qwen4-35B-A3B (Unsloth UD-Q4_K_XL)",
+      "description": "Local UD-Q4_K_XL via llama-server",
+      "context_window": 65536,
+      "max_context_window": 65536,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "none",
+          "description": "Disable thinking"
+        },
+        {
+          "effort": "low",
+          "description": "Light reasoning for routine tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deeper reasoning for complex tasks"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra reasoning for difficult tasks"
+        }
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "base_instructions": "You are a coding agent. Follow the user\u0027s instructions and repository guidance. Inspect relevant files before editing, preserve unrelated changes, and verify your work.",
+      "supports_reasoning_summaries": false,
+      "supports_reasoning_summary_parameter": false,
+      "support_verbosity": false,
+      "supports_parallel_tool_calls": true,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "experimental_supported_tools": []
+    }
+  ]
+}
